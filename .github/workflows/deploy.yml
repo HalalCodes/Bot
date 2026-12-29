@@ -1,0 +1,59 @@
+name: Deploy Single Club Bot
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Unzip project
+        run: if [ -f single-club-bot.zip ]; then unzip -o single-club-bot.zip -x '.github/*'; fi
+      - name: Install wrangler
+        run: npm install -g wrangler@4
+      - name: Prepare database
+        run: |
+          db_id() { wrangler d1 list --json | jq -r '.[] | select(.name=="single-club") | .uuid'; }
+          ID=$(db_id)
+          if [ -z "$ID" ]; then wrangler d1 create single-club; ID=$(db_id); fi
+          test -n "$ID"
+          cat > wrangler.toml <<TOML
+          name = "single-club-bot"
+          main = "src/index.js"
+          compatibility_date = "2026-01-01"
+          workers_dev = true
+
+          [[d1_databases]]
+          binding = "DB"
+          database_name = "single-club"
+          database_id = "$ID"
+          TOML
+          wrangler d1 execute single-club --remote --yes --file=schema.sql
+      - name: Deploy and connect Telegram
+        run: |
+          API="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/subdomain"
+          AUTH="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          SUB=$(curl -s -H "$AUTH" "$API" | jq -r '.result.subdomain // empty')
+          if [ -z "$SUB" ]; then
+            SUB="sc-${CLOUDFLARE_ACCOUNT_ID:0:10}"
+            curl -sf -X PUT -H "$AUTH" -H "Content-Type: application/json" "$API" -d "{\"subdomain\":\"$SUB\"}" > /dev/null
+          fi
+          wrangler deploy
+          SECRET=$(printf '%s' "$BOT_TOKEN" | sha256sum | cut -d' ' -f1)
+          echo "::add-mask::$SECRET"
+          printf '%s' "$BOT_TOKEN" | wrangler secret put BOT_TOKEN
+          printf '%s' "$SECRET" | wrangler secret put WEBHOOK_SECRET
+          if [ -n "$GEMINI_API_KEY" ]; then printf '%s' "$GEMINI_API_KEY" | wrangler secret put GEMINI_API_KEY; fi
+          TG="https://api.telegram.org/bot$BOT_TOKEN"
+          curl -s "$TG/setWebhook" -d "url=https://single-club-bot.$SUB.workers.dev" -d "secret_token=$SECRET" | jq -e '.ok'
+          curl -s "$TG/setMyCommands" -H "Content-Type: application/json" -d '{"commands":[{"command":"start","description":"মেনু"},{"command":"ask","description":"AI পরামর্শদাতা (১৮+)"},{"command":"since","description":"কবে থেকে সিঙ্গেল"},{"command":"delete","description":"আমার তথ্য মুছুন"}]}' | jq -e '.ok'
